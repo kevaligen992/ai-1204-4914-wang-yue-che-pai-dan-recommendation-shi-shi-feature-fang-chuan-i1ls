@@ -93,3 +93,23 @@ class TransformVersionRouterService:
     def list_versions(self, family: str | None = None) -> list[dict[str, Any]]:
         """List all persisted transform versions in chronological order."""
         return [spec.to_dict() for spec in self._engine.list_versions(family=family)]
+
+    def get_version(self, version_id: str) -> TransformVersionSpec | None:
+        """Load one version generation by id."""
+        return self._engine.get_version(version_id)
+
+    def set_version_status(self, version_id: str, status: str) -> TransformVersionSpec:
+        """Transition a version generation status (used by urgent rollback)."""
+        return self._engine.set_version_status(version_id, status)
+
+    def revoke_version(self, version_id: str) -> TransformVersionSpec:
+        """Mark a faulty operator generation REVOKED so routing no longer selects it.
+
+        The original effective window and fingerprint are preserved as evidence; only
+        the routing status changes. Already-pinned batches keep their immutable pin.
+        """
+        return self._engine.set_version_status(version_id, "REVOKED")
+
+    def evict_version_cache(self, version_id: str) -> int:
+        """Delete all fingerprint-bound cache rows for one generation."""
+        return self._engine.evict_cache_for_version(version_id)

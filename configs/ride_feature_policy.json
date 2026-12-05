@@ -53,5 +53,23 @@
     "max_seq_len": 16,
     "invariance_atol": 1e-6,
     "scoring_weights": [0.28, -0.22, -0.31, 0.19, 0.14]
+  },
+  "operator_rollback": {
+    "default_family": "dispatch_surge_markup",
+    "restore_ttl_sec": 86400,
+    "saga_steps": [
+      "ROLLBACK_REQUESTED",
+      "REVOKE_BAD_VERSION",
+      "ACTIVATE_REPLACEMENT",
+      "EVICT_OLD_CACHE",
+      "MARK_BOUNDARY",
+      "PRESERVE_REVIEW_HOLDS"
+    ],
+    "retention": {
+      "normal_batch_retention_days": 90,
+      "revoked_batch_retention_days": 365,
+      "cache_retention_days": 7,
+      "audit_retention_days": 730
+    }
   }
 }

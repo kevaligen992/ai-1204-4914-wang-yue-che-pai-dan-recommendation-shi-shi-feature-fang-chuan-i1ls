@@ -140,6 +140,36 @@ class TransformVersionEngine:
             )
             return int(cursor.rowcount)
 
+    def evict_cache_for_version(self, version_id: str) -> int:
+        """Evict every cache row bound to a generation (all fingerprints/windows).
+
+        Used by urgent rollback: the revoked operator's cached aggregates must never
+        be served to a batch routed to the replacement generation.
+        """
+        with self._store.connection() as conn:
+            cursor = conn.execute(
+                "DELETE FROM feature_cache_meta WHERE version_id = ?",
+                (version_id,),
+            )
+            return int(cursor.rowcount)
+
+    def get_version(self, version_id: str) -> TransformVersionSpec | None:
+        """Load one persisted version generation by id."""
+        matches = [v for v in self.list_versions() if v.version_id == version_id]
+        return matches[0] if matches else None
+
+    def set_version_status(self, version_id: str, status: str) -> TransformVersionSpec:
+        """Transition a generation status (e.g. ACTIVE -> REVOKED) without rewriting its window."""
+        existing = self.get_version(version_id)
+        if existing is None:
+            raise KeyError(f"Transform version not found: {version_id}")
+        with self._store.connection() as conn:
+            conn.execute(
+                "UPDATE transform_versions SET status = ? WHERE version_id = ?",
+                (status, version_id),
+            )
+        return replace(existing, status=status)
+
     def register_version(
         self,
         spec: TransformVersionSpec,

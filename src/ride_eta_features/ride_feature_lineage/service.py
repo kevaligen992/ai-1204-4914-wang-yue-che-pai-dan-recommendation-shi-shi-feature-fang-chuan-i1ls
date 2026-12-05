@@ -18,6 +18,7 @@ from ride_eta_features.transform_ver_router.contracts import TransformVersionSpe
 from ride_eta_features.transform_ver_router.service import TransformVersionRouterService
 from ride_eta_features.trip_watermark_gate.service import TripWatermarkGateService
 from ride_eta_features.zone_prior_backfill.contracts import PriorTable
+from ride_eta_features.operator_rollback.service import OperatorRollbackService
 from ride_eta_features.zone_prior_backfill.service import ZonePriorBackfillService
 
 
@@ -57,6 +58,12 @@ class RideFeatureLineageService:
             policy_section=self._policy.get("batch_packer", {}),
         )
         self._ledger = LineageLedgerEngine(store=store)
+        # M8: urgent operator rollback, batch version pinning, capacity exactly-once, retention.
+        self.rollback = OperatorRollbackService(
+            store=store,
+            router_service=self.version_router,
+            policy=self._policy,
+        )
 
     def execute_pipeline(
         self,

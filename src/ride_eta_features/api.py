@@ -14,6 +14,8 @@ from ride_eta_features.core.watermark_wal_db import (
     load_policy,
     project_root_dir,
 )
+from ride_eta_features.operator_rollback.contracts import OperatorRollbackError
+from ride_eta_features.operator_rollback.scenario import run_incident_demo
 from ride_eta_features.ride_feature_lineage.service import RideFeatureLineageService
 from ride_eta_features.transform_ver_router.contracts import DagCycleError, VersionConflictError
 
@@ -31,6 +33,17 @@ ROUTE_TABLE: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/dispatch/pack", "summary": "Pack dispatch feature batch with invariance audit"},
     {"method": "POST", "path": "/api/pipeline/run", "summary": "Execute full M1-M7 feature pipeline and record lineage"},
     {"method": "GET", "path": "/api/lineage/runs", "summary": "List persisted feature lineage runs"},
+    {"method": "POST", "path": "/api/rollback/issue", "summary": "Issue urgent operator rollback; same rollback_id retries/replays idempotently"},
+    {"method": "POST", "path": "/api/rollback/retry", "summary": "Resume a failed rollback saga with the original request"},
+    {"method": "GET", "path": "/api/rollback/receipt", "summary": "Fetch a rollback receipt including the effective batch boundary"},
+    {"method": "GET", "path": "/api/rollback/orders", "summary": "List rollback orders and receipts"},
+    {"method": "GET", "path": "/api/rollback/batches", "summary": "List dispatch batches with immutable version pins and states"},
+    {"method": "GET", "path": "/api/rollback/batch", "summary": "Fetch one batch pin, frozen snapshot, and capacity reservations"},
+    {"method": "POST", "path": "/api/rollback/review/hold", "summary": "Place an indefinite review hold on a frozen batch result"},
+    {"method": "POST", "path": "/api/rollback/review/close", "summary": "Close batch review with KEEP or RELEASE retention decision"},
+    {"method": "GET", "path": "/api/rollback/retention-policy", "summary": "Return the system-adjudicated batch/cache/audit retention ruling"},
+    {"method": "POST", "path": "/api/rollback/retention/enforce", "summary": "Enforce (or dry-run) retention GC for batches, cache, and audit records"},
+    {"method": "POST", "path": "/api/rollback/demo", "summary": "Run the evening-peak ETA rollback incident drill end-to-end"},
 ]
 
 
@@ -235,11 +248,101 @@ def dispatch(
             runs = ctx.service.list_runs(limit=limit)
             return HTTPStatus.OK, {"count": len(runs), "runs": runs}
 
+        # ===== M8: operator urgent rollback / batch pinning / retention =====
+
+        if verb == "POST" and route == "/api/rollback/issue":
+            if "rollback_id" not in body or "bad_version_id" not in body:
+                return HTTPStatus.BAD_REQUEST, {
+                    "error": "Missing required fields: rollback_id, bad_version_id (and "
+                    "replacement_version_id or restore_from_version_id)"
+                }
+            fault_step = body.get("inject_failure_step")
+            if fault_step:
+                ctx.service.rollback.inject_fault(
+                    str(fault_step), int(body.get("inject_failure_times", 1))
+                )
+            receipt = ctx.service.rollback.issue_rollback(body)
+            return HTTPStatus.OK, receipt.to_dict()
+
+        if verb == "POST" and route == "/api/rollback/retry":
+            rollback_id = str(body.get("rollback_id") or query.get("rollback_id", [None])[0] or "")
+            if not rollback_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "Missing required field: rollback_id"}
+            receipt = ctx.service.rollback.retry_rollback(rollback_id)
+            return HTTPStatus.OK, receipt.to_dict()
+
+        if verb == "GET" and route == "/api/rollback/receipt":
+            rollback_id = query.get("rollback_id", [None])[0]
+            if not rollback_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "Missing query parameter: rollback_id"}
+            receipt = ctx.service.rollback.get_receipt(str(rollback_id))
+            if receipt is None:
+                return HTTPStatus.NOT_FOUND, {"error": f"Rollback order not found: {rollback_id}"}
+            return HTTPStatus.OK, {"receipt": receipt.to_dict()}
+
+        if verb == "GET" and route == "/api/rollback/orders":
+            limit = int(query.get("limit", ["50"])[0])
+            receipts = ctx.service.rollback.list_rollbacks(limit=limit)
+            return HTTPStatus.OK, {"count": len(receipts), "rollbacks": [r.to_dict() for r in receipts]}
+
+        if verb == "GET" and route == "/api/rollback/batches":
+            family = query.get("family", [None])[0]
+            state = query.get("state", [None])[0]
+            batches = ctx.service.rollback.list_batches(family=family, state=state)
+            return HTTPStatus.OK, {"count": len(batches), "batches": batches}
+
+        if verb == "GET" and route == "/api/rollback/batch":
+            batch_id = query.get("batch_id", [None])[0]
+            if not batch_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "Missing query parameter: batch_id"}
+            detail = ctx.service.rollback.get_batch_detail(str(batch_id))
+            if detail is None:
+                return HTTPStatus.NOT_FOUND, {"error": f"Batch not found: {batch_id}"}
+            return HTTPStatus.OK, detail
+
+        if verb == "POST" and route == "/api/rollback/review/hold":
+            batch_id = str(body.get("batch_id", ""))
+            if not batch_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "Missing required field: batch_id"}
+            snapshot = ctx.service.rollback.hold_batch_for_review(
+                batch_id, reason=str(body.get("reason", "ops review hold"))
+            )
+            return HTTPStatus.OK, {"snapshot": snapshot}
+
+        if verb == "POST" and route == "/api/rollback/review/close":
+            batch_id = str(body.get("batch_id", ""))
+            decision = str(body.get("decision", ""))
+            if not batch_id or not decision:
+                return HTTPStatus.BAD_REQUEST, {"error": "Missing required fields: batch_id, decision=KEEP|RELEASE"}
+            snapshot = ctx.service.rollback.close_batch_review(batch_id, decision)
+            return HTTPStatus.OK, {"snapshot": snapshot}
+
+        if verb == "GET" and route == "/api/rollback/retention-policy":
+            return HTTPStatus.OK, ctx.service.rollback.retention_ruling()
+
+        if verb == "POST" and route == "/api/rollback/retention/enforce":
+            now_ts = body.get("now_ts")
+            report = ctx.service.rollback.enforce_retention(
+                float(now_ts) if now_ts is not None else None,
+                dry_run=bool(body.get("dry_run", False)),
+            )
+            return HTTPStatus.OK, report.to_dict()
+
+        if verb == "POST" and route == "/api/rollback/demo":
+            report = run_incident_demo(
+                ctx.store,
+                export_dir=body.get("export_dir", ctx.export_dir),
+                inject_failure=bool(body.get("inject_failure", True)),
+            )
+            return HTTPStatus.OK, report
+
         return HTTPStatus.NOT_FOUND, {"error": f"Route not found: {verb} {route}"}
     except (VersionConflictError, DagCycleError) as exc:
         return HTTPStatus.CONFLICT, {"error": str(exc)}
     except (ValueError, KeyError) as exc:
         return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+    except OperatorRollbackError as exc:
+        return HTTPStatus.CONFLICT, {"error": str(exc), "error_type": type(exc).__name__}
 
 
 def create_server(

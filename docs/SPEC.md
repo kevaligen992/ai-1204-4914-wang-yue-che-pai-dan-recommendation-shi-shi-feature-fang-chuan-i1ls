@@ -76,3 +76,41 @@ $$\sigma^2 = \max\left(0,\, \frac{M_{2,n}}{n}\right), \quad s_{\varepsilon} = \s
 | `CONFLICT_BLOCKED` | M3 | 候选版本生效时间窗与同族活跃版本重叠 |
 | `EMPTY_POSITIVE_BUCKET` | M2 | 区域评估桶全负样本，避免 0/0 除零 |
 | `OOD_MAHALANOBIS_AND_*` | M5 | 实时聚合偏离先验分布且突破路况物理边界，回退历史先验 |
+
+## 4. 紧急撤回、批次钉扎与保留契约（M8）
+
+### 4.1 批次版本钉扎（Batch Pinning）
+
+- 每个调度批次 `batch_id` 在首次计算前获取唯一钉扎 `(pinned_version_id, pinned_fingerprint)`；钉扎写入后不可变：重复钉同一版本返回原钉，请求钉到另一版本必须抛 `BatchPinConflictError`。
+- 批次内全部请求的加价 ETA 输出必须满足 `|\{line.version_id\}| = 1` 且 `|\{line.config_fingerprint\}| = 1`；整批校验和
+  `batch_checksum = SHA256(canonical_json({batch_id, version_id, config_fingerprint, at_ts, lines}))`。
+- 钉扎到已撤回（`REVOKED`）版本的在算/已出派批次继续按原版本算完并冻结，不做中途换版；新认领批次的路由解析只接受 `status='ACTIVE'` 且覆盖 `at_ts` 的世代（沿用 M3 半开窗）。
+
+### 4.2 撤回边界与回执
+
+- 撤回 Saga 固定六步且每步有确定性幂等键 `rb:{rollback_id}:{step}`：
+  `ROLLBACK_REQUESTED → REVOKE_BAD_VERSION → ACTIVATE_REPLACEMENT → EVICT_OLD_CACHE → MARK_BOUNDARY → PRESERVE_REVIEW_HOLDS`。
+- 生效批次边界裁定：同族批次按 `(batch_seq, batch_id)` 排序，`effective_from_batch_id` 为**第一个未钉版本的 `PENDING` 批次**；若不存在则为 `null` 且规则 `NEXT_BATCH_CLAIM_AFTER_SWITCH`（回执给出 `next_batch_seq`）。钉在坏版本的 `DISPATCHED/COMPLETED` 批次列入 `dispatched_frozen_batch_ids`，`COMPUTING` 列入 `in_flight_honored_old_batch_ids`。
+- 回执必须包含 `rollback_id`、坏/好版本 id 与指纹、`effective_from_batch_id/seq`、`boundary_rule`、中文 `boundary_statement`、六步台账状态、冻结证据 `(batch_id, version_id, config_fingerprint, batch_checksum)` 与 `receipt_digest`。
+- 重试语义：`rollback_id` 相同且订单 `APPLIED` → 返回原回执副本 `idempotent_replay=true`，零副作用；`FAILED` → 从持久化请求续跑，已 journal 步骤回放不重复执行。任一 Saga 步骤失败时订单置 `FAILED` 并保留 `last_error`，已冻结快照与运力余额不变。
+
+### 4.3 缓存与运力幂等
+
+- 撤回第 4 步删除 `feature_cache_meta` 中 `version_id = bad_version_id` 的全部行（跨指纹/窗口）；其他版本缓存不动。
+- 批次提交的结果 `(version_id, config_fingerprint)` 必须与批次钉扎严格相等，否则 `BatchProvenanceError` 且不写快照——旧缓存/跨版本结果不得落为新批次。
+- 区域运力扣减唯一键为 `{commit_idempotency_key|dispatch-commit:{batch_id}}:cap:{batch_id}:{zone_id}`；仅当 `INSERT OR IGNORE` 实际插入（`changes()==1`）时累加 `zone_capacity_balances`；批次快照已存在时提交整体回放。重试任意次，每区每批至多扣一次。
+
+### 4.4 保留裁定（Retention Ruling）
+
+默认策略（可由 `configs/ride_feature_policy.json:operator_rollback.retention` 覆盖）：
+
+| 对象 | 条件 | 保留期/动作 |
+| --- | --- | --- |
+| `batch_result_snapshots` | 被撤回版本产出且处于 `UNDER_REVIEW`/`review_hold` | 保留至复核结案；兜底 `revoked_batch_retention_days=365` 天 |
+| `batch_result_snapshots` | `REVIEWED_KEEP` | 永久 |
+| `batch_result_snapshots` | `REVIEWED_RELEASED` 或普通批次超 `normal_batch_retention_days=90` 天 | GC 删除 |
+| `feature_cache_meta` | 版本状态 `REVOKED` 或 `updated_at` 超 `cache_retention_days=7` 天 | GC 删除（撤回时坏版本缓存已即时驱逐） |
+| `rollback_orders` + `rollback_ledger_entries` | `APPLIED` 且 `applied_at` 超 `audit_retention_days=730` 天 | GC 删除；`FAILED` 订单保留至结案 |
+| `zone_capacity_reservations` / `zone_capacity_balances` | 全部 | 永久审计，不参与 GC |
+
+`enforce_retention(now_ts, dry_run)` 对每条记录给出 `KEEP_* / DELETE_*` 决策明细与分类计数；`dry_run=True` 只报告不删除。

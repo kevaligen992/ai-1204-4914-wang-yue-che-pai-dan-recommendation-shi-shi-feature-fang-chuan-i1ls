@@ -14,6 +14,7 @@ from ride_eta_features.core.watermark_wal_db import (
     load_policy,
     project_root_dir,
 )
+from ride_eta_features.operator_rollback.scenario import run_incident_demo
 from ride_eta_features.ride_feature_lineage.service import RideFeatureLineageService
 
 
@@ -233,6 +234,61 @@ def run_lineage_command(
         store.close()
 
 
+def run_rollback_demo_command(
+    db_path: str | None = None,
+    export_dir: str | None = None,
+    inject_failure: bool = True,
+) -> dict[str, Any]:
+    """Run the evening-peak markup ETA urgent rollback incident drill end-to-end."""
+
+    resolved_db = db_path or os.environ.get("RIDE_FEATURES_DB") or ":memory:"
+    store = WatermarkWalStore(resolved_db)
+    try:
+        report = run_incident_demo(
+            store,
+            export_dir=export_dir,
+            inject_failure=inject_failure,
+        )
+        report["journal_mode"] = store.journal_mode()
+        report["table_counts"] = store.table_counts()
+        return report
+    finally:
+        store.close()
+
+
+def run_rollback_retention_command(
+    db_path: str | None = None,
+    *,
+    enforce: bool = False,
+    dry_run: bool = False,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Print the retention ruling and optionally enforce GC over batches/cache/audit."""
+
+    store, service = _build_service(db_path)
+    try:
+        ruling = service.rollback.retention_ruling()
+        if enforce or dry_run:
+            report = service.rollback.enforce_retention(now_ts=now_ts, dry_run=dry_run or not enforce)
+            return {
+                "command": "rollback-retention",
+                "status": "ok",
+                "mode": "dry_run" if (dry_run or not enforce) else "enforce",
+                "ruling": ruling,
+                "report": report.to_dict(),
+                "table_counts": store.table_counts(),
+            }
+        return {
+            "command": "rollback-retention",
+            "status": "ok",
+            "mode": "ruling-only",
+            "ruling": ruling,
+            "table_counts": store.table_counts(),
+        }
+    finally:
+        store.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ride_eta_features",
@@ -258,6 +314,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_lin.add_argument("--run-id", default=None, help="Specific run_id to inspect or export.")
     p_lin.add_argument("--export-path", default=None, help="Output JSON path for atomic run export.")
     p_lin.add_argument("--limit", type=int, default=20, help="Max runs to list.")
+
+    p_rb = sub.add_parser(
+        "rollback-demo",
+        help="Run the evening-peak markup ETA urgent rollback drill with faulted retry and retention.",
+    )
+    p_rb.add_argument("--export-dir", default=None, help="Directory for atomic rollback receipt JSON export.")
+    p_rb.add_argument(
+        "--no-fault",
+        action="store_true",
+        help="Do not inject a mid-saga failure; run the rollback straight to APPLIED.",
+    )
+
+    p_rr = sub.add_parser(
+        "rollback-retention",
+        help="Show the retention ruling; optionally dry-run or enforce batch/cache/audit GC.",
+    )
+    p_rr.add_argument("--enforce", action="store_true", help="Actually delete expired records.")
+    p_rr.add_argument("--dry-run", action="store_true", help="Report what would be deleted without deleting.")
+    p_rr.add_argument("--now-ts", type=float, default=None, help="Simulated current epoch seconds for GC.")
     return parser
 
 
@@ -278,6 +353,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_id=args.run_id,
             export_path=args.export_path,
             limit=args.limit,
+        )
+    elif args.command == "rollback-demo":
+        payload = run_rollback_demo_command(
+            db_path=args.db,
+            export_dir=args.export_dir,
+            inject_failure=not args.no_fault,
+        )
+    elif args.command == "rollback-retention":
+        payload = run_rollback_retention_command(
+            db_path=args.db,
+            enforce=args.enforce,
+            dry_run=args.dry_run,
+            now_ts=args.now_ts,
         )
     else:
         parser.error(f"Unknown command: {args.command}")

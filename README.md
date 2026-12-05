@@ -2,11 +2,11 @@
 
 # ride_eta_features · 网约车派单推荐实时特征防穿越与超时兜底
 
-基于 Python 3.11 纯标准库实现的网约车派单推荐实时特征流水线，覆盖事件时间水位线推进、半开时间窗防穿越过滤、迟到埋点隔离与空正样本安全评估、实时算子世代版本路由与指纹缓存失效、Welford 数值稳定滚动供需编码、三级区域历史先验兜底与温度校准 OOD 拒识、批不变动态 Padding 派单特征批装配以及 SQLite WAL 血缘台账原子导出。
+基于 Python 3.11 纯标准库实现的网约车派单推荐实时特征流水线，覆盖事件时间水位线推进、半开时间窗防穿越过滤、迟到埋点隔离与空正样本安全评估、实时算子世代版本路由与指纹缓存失效、Welford 数值稳定滚动供需编码、三级区域历史先验兜底与温度校准 OOD 拒识、批不变动态 Padding 派单特征批装配、SQLite WAL 血缘台账原子导出，以及**加价算子紧急撤回：批次级版本钉扎、撤回回执生效批次边界、失败可重试的幂等 Saga、已出派原版结果冻结复核、区域运力恰好一次扣减与历史批次/缓存保留裁定**。
 
 ## 架构概览
 
-项目采用 7 个物理隔离的领域子包（严格无环 DAG，跨模块仅经 `contracts.py` / `service.py` 公开契约通信）与独立 SQLite WAL 持久层：
+项目采用 8 个物理隔离的领域子包（严格无环 DAG，跨模块仅经 `contracts.py` / `service.py` 公开契约通信）与独立 SQLite WAL 持久层：
 
 1. `trip_watermark_gate`：单调区域水位线推进、半开时间窗 `[t_start, t_end)` 归属校验与未来时间戳/未来完单穿越拦截。
 2. `delayed_ping_isolator`：迟到 GPS/订单埋点 SQLite WAL 幂等隔离登记、原因码归因与空正样本安全统计（F1 / PR-AUC）。
@@ -15,6 +15,7 @@
 5. `zone_prior_backfill`：超时/稀疏区域三级历史先验兜底（区域时段 → 行政区 → 城市全局）、温度缩放置信校准与 Mahalanobis + 物理边界 OOD 拒识。
 6. `dispatch_batch_packer`：变长司机行程轨迹动态 Padding 拼批与严格 `batch=1` 批不变掩码注意力池化。
 7. `ride_feature_lineage`：跨模块事件守恒对账（`ingested = valid_encoded + quarantined_late + future_blocked + out_of_window`）、SQLite WAL 台账落盘与原子 JSON 清单导出。
+8. `operator_rollback`：加价算子紧急撤回 Saga（六步台账 + 故障重试幂等）、批次不可变版本钉扎（同批单版本）、撤回回执与生效批次边界、已出派结果快照冻结与复核 hold、区域运力幂等扣减、历史批次/缓存/台账保留策略与 GC。详见 [docs/ROLLBACK.md](docs/ROLLBACK.md)。
 
 ## 快速运行（零第三方依赖）
 
@@ -37,6 +38,12 @@ PYTHONPATH=src python3 -m ride_eta_features.cli degraded
 PYTHONPATH=src python3 -m ride_eta_features.cli --db /tmp/ride_eta.sqlite3 watermark
 PYTHONPATH=src python3 -m ride_eta_features.cli --db /tmp/ride_eta.sqlite3 pack
 PYTHONPATH=src python3 -m ride_eta_features.cli --db /tmp/ride_eta.sqlite3 lineage
+
+# 晚高峰加价算子 ETA 算偏紧急撤回演练（首试注入失败 -> 同 id 幂等重试 -> 回执边界 rb_batch_1812）
+PYTHONPATH=src python3 -m ride_eta_features.cli rollback-demo --export-dir /tmp/ride_eta_exports
+# 查看保留裁定；--dry-run 预览 GC，--enforce 真正清理（可用 --now-ts 模拟时钟）
+PYTHONPATH=src python3 -m ride_eta_features.cli rollback-retention
+PYTHONPATH=src python3 -m ride_eta_features.cli rollback-retention --dry-run --now-ts 1767800000
 ```
 
 ### 3. 启动 HTTP API 服务
@@ -54,9 +61,15 @@ curl http://127.0.0.1:18214/routes
 curl -X POST http://127.0.0.1:18214/api/pipeline/run \
   -H 'Content-Type: application/json' \
   -d '{"mode": "degraded"}'
+
+# 紧急撤回演练（也可直接 POST /api/rollback/issue 提交 rollback_id + bad/replacement 版本）
+curl -X POST http://127.0.0.1:18214/api/rollback/demo -H 'Content-Type: application/json' -d '{}'
+curl 'http://127.0.0.1:18214/api/rollback/receipt?rollback_id=rb_20241204_1820_eta_bias'
+curl http://127.0.0.1:18214/api/rollback/retention-policy
 ```
 
 ## 文档
 
 - [系统规格与数学契约](docs/SPEC.md)
 - `docs/ARCHITECTURE.md`：子系统边界、关键工程约束与回归测试索引。
+- [紧急撤回、批次钉扎与保留裁定设计](docs/ROLLBACK.md)：M8 撤回 Saga、幂等/恰好一次语义与保留策略。

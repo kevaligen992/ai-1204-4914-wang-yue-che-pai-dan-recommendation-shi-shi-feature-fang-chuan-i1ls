@@ -148,6 +148,132 @@ CREATE TABLE IF NOT EXISTS lineage_runs (
     manifest_json TEXT NOT NULL,
     created_at REAL NOT NULL
 );
+
+-- ===== Operator urgent rollback / batch version pinning (M8) =====
+
+-- One row per dispatch batch of driver requests. The pinned version is immutable
+-- once claimed: every request in the batch is computed under that single generation.
+CREATE TABLE IF NOT EXISTS dispatch_batches (
+    batch_id TEXT PRIMARY KEY,
+    family TEXT NOT NULL,
+    batch_seq INTEGER NOT NULL,
+    request_count INTEGER NOT NULL DEFAULT 0,
+    zone_ids_json TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL,
+    pinned_version_id TEXT,
+    pinned_fingerprint TEXT,
+    pin_source TEXT,
+    pin_rollback_id TEXT,
+    registered_at REAL NOT NULL,
+    claimed_at REAL,
+    dispatched_at REAL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_dispatch_batches_family_seq
+    ON dispatch_batches(family, batch_seq);
+
+CREATE INDEX IF NOT EXISTS idx_dispatch_batches_state
+    ON dispatch_batches(family, state);
+
+-- Immutable frozen result of an already-dispatched batch, bound to the exact
+-- operator version + config fingerprint + checksum that produced it. Rollback
+-- never rewrites these rows; retention is the only path that removes them.
+CREATE TABLE IF NOT EXISTS batch_result_snapshots (
+    batch_id TEXT PRIMARY KEY,
+    family TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    config_fingerprint TEXT NOT NULL,
+    batch_checksum TEXT NOT NULL,
+    result_kind TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    request_ids_json TEXT NOT NULL,
+    dispatched_at REAL NOT NULL,
+    retained_until REAL NOT NULL,
+    review_hold INTEGER NOT NULL DEFAULT 0,
+    review_status TEXT NOT NULL DEFAULT 'NONE',
+    review_reason TEXT,
+    review_closed_at REAL,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_batch_snapshots_version
+    ON batch_result_snapshots(version_id);
+
+CREATE INDEX IF NOT EXISTS idx_batch_snapshots_retention
+    ON batch_result_snapshots(review_hold, review_status, dispatched_at);
+
+-- Urgent rollback orders and their receipt state machine. rollback_id is the
+-- client-supplied idempotency token; retries with the same id never duplicate
+-- the saga's ledger effects.
+CREATE TABLE IF NOT EXISTS rollback_orders (
+    rollback_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    family TEXT NOT NULL,
+    bad_version_id TEXT NOT NULL,
+    replacement_version_id TEXT,
+    restore_from_version_id TEXT,
+    reason TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    effective_ts REAL NOT NULL,
+    switch_ts REAL,
+    effective_from_batch_id TEXT,
+    effective_from_batch_seq INTEGER,
+    request_json TEXT NOT NULL,
+    receipt_json TEXT,
+    last_error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    applied_at REAL
+);
+
+-- Append-only rollback ledger (撤回台账): one deterministic idempotency key per
+-- (rollback_id, saga step). Retries skip journaled steps, so the ledger is never
+-- rewritten or duplicated.
+CREATE TABLE IF NOT EXISTS rollback_ledger_entries (
+    entry_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    rollback_id TEXT NOT NULL,
+    step TEXT NOT NULL,
+    entry_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rollback_ledger_rollback
+    ON rollback_ledger_entries(rollback_id, step);
+
+-- Idempotent zone capacity deductions for dispatch commits / rollback capacity
+-- steps. A unique idempotency key per effect means retries deduct at most once.
+CREATE TABLE IF NOT EXISTS zone_capacity_reservations (
+    reservation_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    rollback_id TEXT,
+    batch_id TEXT NOT NULL,
+    zone_id TEXT NOT NULL,
+    units REAL NOT NULL,
+    direction TEXT NOT NULL,
+    status TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_capacity_reservations_batch
+    ON zone_capacity_reservations(batch_id);
+
+CREATE INDEX IF NOT EXISTS idx_capacity_reservations_zone
+    ON zone_capacity_reservations(zone_id);
+
+CREATE TABLE IF NOT EXISTS zone_capacity_balances (
+    zone_id TEXT PRIMARY KEY,
+    reserved_units REAL NOT NULL DEFAULT 0,
+    committed_units REAL NOT NULL DEFAULT 0,
+    released_units REAL NOT NULL DEFAULT 0,
+    reservation_count INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -221,6 +347,12 @@ class WatermarkWalStore:
             "transform_versions",
             "feature_cache_meta",
             "lineage_runs",
+            "dispatch_batches",
+            "batch_result_snapshots",
+            "rollback_orders",
+            "rollback_ledger_entries",
+            "zone_capacity_reservations",
+            "zone_capacity_balances",
         )
         counts: dict[str, int] = {}
         with self.connection() as conn:
